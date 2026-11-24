@@ -27,12 +27,14 @@ python3 -I -B -c "import sys; sys.path.insert(0, '$APP'); import auto_rejoin; pr
   > "$APP/VERSION" 2>/dev/null || true
 
 cat > "$BIN/vrchat-auto-rejoin" <<SH
-#!/bin/sh
-exec python3 -I "$APP/auto_rejoin.py" "\$@"
+#!/bin/bash
+# argv[0] = vrchat-rejoin so VR Auto Launcher sees it is running
+exec -a vrchat-rejoin python3 -I "$APP/auto_rejoin.py" "\$@"
 SH
 cat > "$BIN/vrchat-kicks" <<SH
-#!/bin/sh
-exec python3 -I "$APP/vrchat_kicks.py" "\$@"
+#!/bin/bash
+# argv[0] = vrchat-kicks so VR Auto Launcher sees the window is open (no duplicates)
+exec -a vrchat-kicks python3 -I "$APP/vrchat_kicks.py" "\$@"
 SH
 chmod +x "$BIN/vrchat-auto-rejoin" "$BIN/vrchat-kicks"
 
