@@ -10,7 +10,8 @@
 2. помічає обрив: рядок "Resetting game flow ... [RejoinInstance" (те саме
    вікно) або коли VRChat довго сидить поза світом і нікуди не входить;
 3. чекає, поки інтернет повернеться і VRChat перестане пробувати сам;
-4. перезапускає VRChat з посиланням на той самий інстанс — до 10 разів;
+4. відкриває той самий інстанс у запущеній грі, а якщо не вийшло —
+   перезапускає VRChat з посиланням на нього, до 10 разів;
 5. якщо не вийшло (або VRChat закинув у приватний дім) — запускає дім
    у режимі «Друзі+», щоб до тебе могли зайти.
 
@@ -32,7 +33,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 VRC_SUBDIR = "steamapps/compatdata/438100/pfx/drive_c/users/steamuser/AppData/LocalLow/VRChat/VRChat"
 STEAM_ROOTS = ("~/.local/share/Steam", "~/.steam/steam",
                "~/.var/app/com.valvesoftware.Steam/.local/share/Steam")
@@ -71,10 +72,12 @@ GRACE_AFTER_ONLINE = 15      # секунд інтернету, перш ніж 
 QUIET_BEFORE_RESTART = 20    # VRChat сам пробує увійти — не заважати
 STUCK_AFTER = 90             # поза світом і без спроб входу = застрягла в меню
 MAX_WAIT_OFFLINE = 6 * 3600  # довше не чекаємо інтернет
+SOFT_TIMEOUT = 45            # скільки чекати входу після «м'якого» перезаходу (без перезапуску гри)
 JOIN_TIMEOUT = 150           # скільки чекати входу після перезапуску
 LOAD_TIMEOUT = 600           # ...якщо світ уже вантажиться
 MAX_TRIES = 10               # спроб повернутись у той самий інстанс
 HOME_TRIES = 3               # потім стільки спроб піти додому (Друзі+)
+ERROR_LOOP = 4               # стільки невдалих спроб VRChat поспіль = застрягла в петлі помилок
 
 RE_JOINING = re.compile(r"\[Behaviour\] Joining (wrld_[0-9a-f-]+:\S+)")
 RE_ROOM = re.compile(r"\[Behaviour\] Entering Room: (.*)")
@@ -200,14 +203,27 @@ def find_pids(match):
     return pids
 
 
+desktop_mode = False  # остання запущена VRChat була з --no-vr (на екрані, без VR)
+
+
 def vrchat_pids():
-    return find_pids(lambda d: (d / "comm").read_text().strip() == "VRChat.exe")
+    global desktop_mode
+    pids = find_pids(lambda d: (d / "comm").read_text(errors="replace").strip() == "VRChat.exe")
+    args = []
+    for pid in pids:
+        try:
+            args.append(Path(f"/proc/{pid}/cmdline").read_bytes().lower())
+        except OSError:
+            pass
+    if any(args):
+        desktop_mode = any(b"--no-vr" in a for a in args)
+    return pids
 
 
 def steam_game_pids():
     # процес Steam "reaper SteamLaunch AppId=438100" живе, поки гра не закрилась
     return find_pids(lambda d: b"AppId=438100" in (d / "cmdline").read_bytes()
-                     and (d / "comm").read_text().strip() == "reaper")
+                     and (d / "comm").read_text(errors="replace").strip() == "reaper")
 
 
 def wait_gone(get, seconds):
@@ -219,8 +235,53 @@ def wait_gone(get, seconds):
     return not get()
 
 
+def steam_cmd():
+    return (["steam"] if shutil.which("steam")
+            else ["flatpak", "run", "com.valvesoftware.Steam"])
+
+def killed_by_oom(within=240):
+    """Чи закрив VRChat захист від нестачі пам'яті (earlyoom) за останні хвилини."""
+    try:
+        out = subprocess.run(["journalctl", "-u", "earlyoom", "--since", f"-{within}s", "--no-pager", "-o", "cat"],
+                             capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        return False
+    return any("sending SIG" in l and "VRChat.exe" in l for l in out.splitlines())
+
+
+def mem_available_gb():
+    """Вільна памʼять разом із вільним свопом, ГБ (своп теж рятує від закриття)."""
+    try:
+        v = {}
+        for l in open("/proc/meminfo"):
+            k, rest = l.split(":", 1)
+            v[k] = int(rest.split()[0])
+        return (v["MemAvailable"] + v.get("SwapFree", 0)) / 1048576
+    except Exception:
+        return None
+
+
+def launch_vrchat(instance, desktop=None):
+    """desktop: True = --no-vr, False = VR, None = так, як VRChat була запущена востаннє."""
+    cmd = steam_cmd() + ["-applaunch", "438100"]
+    if instance:
+        cmd.append(f"vrchat://launch?ref=vrchat.com&id={instance}")
+    if desktop_mode if desktop is None else desktop:
+        cmd.append("--no-vr")
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def soft_rejoin(instance):
+    """Просто відкрити посилання на інстанс у запущеній грі — без закриття VRChat."""
+    if DRY_RUN:
+        log(L(f"[тест] перезайшла б у {instance} без перезапуску", f"[test] would rejoin {instance} without a restart"))
+        return True
+    log(L(f"перезаходжу в {instance} без перезапуску гри", f"rejoining {instance} without restarting the game"))
+    launch_vrchat(instance)
+    return True
+
+
 def restart_into(instance):
-    url = f"vrchat://launch?ref=vrchat.com&id={instance}"
     if DRY_RUN:
         log(L(f"[тест] перезапустила б VRChat у {instance}", f"[test] would restart VRChat into {instance}"))
         return True
@@ -235,11 +296,7 @@ def restart_into(instance):
         return False
     time.sleep(5)
     log(L(f"запускаю VRChat у {instance}", f"starting VRChat in {instance}"))
-    steam = (["steam"] if shutil.which("steam")
-             else ["flatpak", "run", "com.valvesoftware.Steam"])
-    subprocess.Popen(steam + ["-applaunch", "438100", url],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
+    launch_vrchat(instance)
     return True
 
 
@@ -341,16 +398,22 @@ class Rejoiner:
         self.ev = None             # поточний обрив
         self.online_since = None
         self.restarted_at = None
+        self.soft = None           # поточна спроба — «м'який» перезахід: "tries" або "home_tries"
         self.loading = False
         self.replaying = False     # читаємо старий лог при старті — не діяти
+        self.was_running = False   # VRChat щойно працював
+        self.oom_restarts = []     # коли ми піднімали гру після закриття через нестачу пам'яті
+        self.mem_warned = 0.0
+        self.gave_up_at = 0.0
+        self.fail_streak = 0       # невдалих «Resetting game flow» поспіль без входу
 
     # --- події з логу ---
 
     def feed(self, line, now):
         if m := RE_ME.search(line):
             self.me = m.group(1)
-        if RE_PROGRESS.search(line):
-            self.last_progress = now
+        if RE_PROGRESS.search(line) and "local:error" not in line and "state: Disconnecting" not in line:
+            self.last_progress = now  # «local:error_…» — це екран помилки, а не вхід у світ
         if m := RE_ROOM.search(line):
             self.room = m.group(1).strip()
         if m := RE_JOINING.search(line):
@@ -363,6 +426,7 @@ class Rejoiner:
         if m := RE_RESET.search(line):
             reason, flags = m.group(1), m.group(2)
             if reason != "Destination instance set":
+                self.fail_streak += 1
                 self.in_room = False
                 self.loading = False
                 self.left_at = self.left_at or now
@@ -374,6 +438,7 @@ class Rejoiner:
                 elif "RejoinInstance" in flags and self.instance and not self.ev:
                     self.start(reason, now)
         if RE_JOINED.search(line):
+            self.fail_streak = 0
             self.in_room = True
             self.left_at = None
             self.loading = False
@@ -388,6 +453,7 @@ class Rejoiner:
         self.in_room = False
         self.loading = False
         self.left_at = None
+        self.fail_streak = 0
         if not self.ev:
             self.instance = None
 
@@ -401,10 +467,14 @@ class Rejoiner:
         log(L(f"обрив: {reason}; інстанс {self.instance}", f"kicked: {reason}; instance {self.instance}"))
 
     def finish(self, result, now, **extra):
+        self.fail_streak = 0
+        if result == "failed":
+            self.gave_up_at = now  # після «здаюсь» пів години не чіпаємо петлю помилок
         self.ev.update(end=now, result=result, **extra)
         save_event(self.ev)
         self.ev = None
         self.restarted_at = None
+        self.soft = None
 
     def joined(self, now):
         ev = self.ev
@@ -441,24 +511,70 @@ class Rejoiner:
     def attempt_failed(self, why):
         log(L(f"спроба не вдалася: {why}", f"attempt failed: {why}"))
         self.ev.setdefault("errors", []).append(why)
+        if self.soft:
+            # без перезапуску не вийшло — така спроба не рахується, далі закриваємо гру
+            self.ev["soft_failed"] = True
+            self.ev[self.soft] = max(0, self.ev[self.soft] - 1)
+            self.soft = None
         self.restarted_at = None
         self.online_since = None
 
     # --- кожні 2 секунди ---
 
+    def oom_watch(self, now):
+        """Гру закрив earlyoom (кінчилась пам'ять) — запустити її знову в той самий інстанс."""
+        if vrchat_pids():
+            self.was_running = True
+            avail = mem_available_gb()
+            if avail is not None and avail < 4.0 and now - self.mem_warned > 1800:
+                self.mem_warned = now
+                log(L(f"пам'яті мало: вільно {avail:.1f} ГБ разом зі свопом", f"low memory: {avail:.1f} GB free incl. swap"))
+                notify(L(f"Пам'ять закінчується (вільно {avail:.1f} ГБ). VRChat скоро закриється — краще перезапустити.",
+                         f"Memory is running out ({avail:.1f} GB free). VRChat may be closed soon."))
+            return False
+        if not self.was_running:
+            return False
+        self.was_running = False
+        if self.replaying or not killed_by_oom():
+            return False
+        self.oom_restarts = [t for t in self.oom_restarts if now - t < 7200]
+        if len(self.oom_restarts) >= 3:
+            log(L("VRChat вже тричі закривалась через пам'ять за 2 години — не запускаю", "VRChat was killed for memory 3 times in 2 hours — not restarting"))
+            return False
+        self.oom_restarts.append(now)
+        log(L(f"VRChat закрита через нестачу пам'яті; запускаю заново в {self.instance}", f"VRChat was killed for lack of memory; restarting into {self.instance}"))
+        notify(L("VRChat закрилась через нестачу пам'яті — запускаю знову", "VRChat was killed for lack of memory — restarting"))
+        if DRY_RUN:
+            return True
+        if not wait_gone(steam_game_pids, 60):
+            log(L("Steam досі вважає VRChat запущеним — не запускаю", "Steam still thinks VRChat is running — not restarting"))
+            return True
+        time.sleep(5)
+        launch_vrchat(self.instance)
+        return True
+
     def tick(self, now):
+        if self.oom_watch(now):
+            return
         if not self.ev:
             wait = LOAD_TIMEOUT if self.loading else STUCK_AFTER
             stuck = (self.instance and not self.in_room and self.left_at
                      and now - self.left_at > wait
                      and now - self.last_progress > wait
                      and vrchat_pids())
-            if stuck:
+            loop = (self.instance and not self.in_room and self.fail_streak >= ERROR_LOOP
+                    and now - self.last_progress > 60  # сама VRChat уже хвилину навіть не пробує світ
+                    and now - self.gave_up_at > 1800 and vrchat_pids() and online())
+            if stuck or loop:
                 self.start(self.last_reason or L("застрягла поза світом", "stuck outside a world"), now)
+                if loop:
+                    log(L(f"VRChat крутиться в петлі помилок ({self.fail_streak} разів) — перезапущу гру",
+                          f"VRChat is stuck in an error loop ({self.fail_streak} times) — will restart the game"))
+                    self.ev["soft_failed"] = True  # м'який перезахід тут не допомагає
             return
         ev = self.ev
         if self.restarted_at:
-            limit = LOAD_TIMEOUT if self.loading else JOIN_TIMEOUT
+            limit = LOAD_TIMEOUT if self.loading else (SOFT_TIMEOUT if self.soft else JOIN_TIMEOUT)
             if now - self.restarted_at > limit:
                 self.attempt_failed(L("після перезапуску вхід не відбувся", "no join after the restart"))
             return
@@ -493,7 +609,10 @@ class Rejoiner:
             notify(L("Не вдалося повернути тебе в VRChat", "Could not get you back into VRChat"))
             self.finish("failed", now)
             return
-        if restart_into(target):
+        kind = "tries" if target == ev["instance"] else "home_tries"
+        can_soft = bool(vrchat_pids()) and not ev.get("soft_failed")
+        self.soft = kind if can_soft else None
+        if (soft_rejoin(target) if can_soft else restart_into(target)):
             self.restarted_at = time.time()
             self.last_progress = self.restarted_at
             if DRY_RUN:

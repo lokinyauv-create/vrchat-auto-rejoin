@@ -23,10 +23,20 @@ Uninstall: `bash ~/.local/share/vrchat-auto-rejoin/uninstall.sh`
 
 1. Notices you were kicked: VRChat shows the connection error, or you sit outside any world for a while.
 2. Waits for the internet to come back and gives VRChat ~20 s to rejoin by itself.
-3. Restarts VRChat **into the same instance**, up to 10 times.
+3. First opens the **same instance** in the running game. If that doesn't work within 45 seconds, it restarts VRChat into it, up to 10 times.
 4. If that instance is gone, it opens **your home world as Friends+** so friends can still join you. Same if VRChat dumped you into a private home.
 
 It follows whatever instance you were in last.
+
+**New in 1.1.0**
+
+- Rejoins without restarting the game when it can.
+- Notices when VRChat is stuck in a loop of error screens, and restarts it.
+- If Linux closed VRChat because memory ran out (`earlyoom`), starts it again in the same instance, at most 3 times in 2 hours. It warns you when memory is low.
+- Desktop mode stays desktop mode: `--no-vr` is kept on a restart.
+- No longer crashes on processes with cut-off Cyrillic names.
+
+Honestly: the error-loop rule was checked by replaying real VRChat logs. Rejoining without a restart and the start after an out-of-memory close have not been confirmed in a live session yet.
 
 ### "VRChat kicks" window
 
@@ -67,10 +77,20 @@ curl -fsSL https://raw.githubusercontent.com/lokinyauv-create/vrchat-auto-rejoin
 
 1. Помічає, що тебе викинуло: зʼявилося вікно з помилкою або ти довго сидиш поза світом.
 2. Чекає, поки повернеться інтернет, і дає VRChat ~20 секунд повернутися самому.
-3. Перезапускає VRChat **у той самий інстанс**, до 10 разів.
+3. Спершу відкриває **той самий інстанс** у запущеній грі. Якщо за 45 секунд не вийшло, перезапускає VRChat у нього, до 10 разів.
 4. Якщо інстансу вже немає, відкриває **твій дім у режимі «Друзі+»**, щоб до тебе могли зайти. Так само, якщо VRChat закинув тебе в приватний дім.
 
 Працює з будь-яким інстансом: вона завжди памʼятає, де ти була востаннє.
+
+**Нове в 1.1.0**
+
+- Повертає без перезапуску гри, коли це можливо.
+- Помічає, що VRChat крутиться в петлі помилок, і перезапускає її.
+- Якщо Linux закрив VRChat через нестачу памʼяті (`earlyoom`), запускає її знову в той самий інстанс, не більше 3 разів за 2 години. Попереджає, коли памʼяті мало.
+- Режим без VR лишається режимом без VR: `--no-vr` зберігається після перезапуску.
+- Більше не падає на процесах з обрізаними кириличними назвами.
+
+Чесно: петлю помилок перевірено на справжніх журналах VRChat. Повернення без перезапуску та запуск після нестачі памʼяті наживо ще не підтверджено.
 
 ### Вікно «Вильоти VRChat»
 
